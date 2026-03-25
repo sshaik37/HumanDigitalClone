@@ -1,0 +1,15 @@
+[theme]
+base            = "dark"
+primaryColor    = "#6c63ff"
+backgroundColor = "#0e0e1a"
+secondaryBackgroundColor = "#1a1a2e"
+textColor       = "#e8e8f0"
+font            = "sans serif"
+
+[server]
+maxUploadSize   = 500   # MB — large enough for video voice samples
+enableCORS      = false
+headless        = true
+
+[browser]
+gatherUsageStats = false
