@@ -16,19 +16,14 @@ WAV2LIP_CHECKPOINT = MODELS_DIR / "wav2lip_gan.pth"
 
 
 def _wav2lip_available() -> bool:
-    inference_script = WAV2LIP_DIR / "inference.py"
-    return inference_script.exists() and WAV2LIP_CHECKPOINT.exists()
+    return (WAV2LIP_DIR / "inference.py").exists() and WAV2LIP_CHECKPOINT.exists()
 
 
 def _run_wav2lip(face_path: str, audio_path: str, out_path: str) -> dict[str, Any]:
-    """Run Wav2Lip inference.py as a subprocess."""
     if not shutil.which("ffmpeg"):
         return {"success": False, "error": "ffmpeg required but not found."}
-
-    inference_script = str(WAV2LIP_DIR / "inference.py")
     cmd = [
-        "python",
-        inference_script,
+        "python", str(WAV2LIP_DIR / "inference.py"),
         "--checkpoint_path", str(WAV2LIP_CHECKPOINT),
         "--face", face_path,
         "--audio", audio_path,
@@ -36,19 +31,14 @@ def _run_wav2lip(face_path: str, audio_path: str, out_path: str) -> dict[str, An
         "--nosmooth",
     ]
     try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=300,
-            cwd=str(WAV2LIP_DIR),
-        )
+        result = subprocess.run(cmd, capture_output=True, text=True,
+                                timeout=300, cwd=str(WAV2LIP_DIR))
         if result.returncode != 0:
-            stderr_snippet = result.stderr[-800:] if result.stderr else "no stderr"
-            return {"success": False, "error": f"Wav2Lip exited {result.returncode}: {stderr_snippet}"}
+            return {"success": False, "error": result.stderr[-800:]}
         if not Path(out_path).exists():
             return {"success": False, "error": "Wav2Lip ran but output file not created."}
-        return {"success": True, "video_path": out_path, "engine": "wav2lip"}
+        return {"success": True, "video_path": out_path, "audio_path": audio_path,
+                "engine": "wav2lip"}
     except subprocess.TimeoutExpired:
         return {"success": False, "error": "Wav2Lip timed out (>5 min)."}
     except Exception as e:
@@ -56,10 +46,7 @@ def _run_wav2lip(face_path: str, audio_path: str, out_path: str) -> dict[str, An
 
 
 def _ffmpeg_static_fallback(face_path: str, audio_path: str, out_path: str) -> dict[str, Any]:
-    """
-    Create a video by looping the face image for the duration of the audio.
-    No lip sync — just a static talking head placeholder.
-    """
+    """Loop the face image for the audio duration — static talking head."""
     if not shutil.which("ffmpeg"):
         return {"success": False, "error": "ffmpeg not found. Install ffmpeg and add to PATH."}
 
@@ -83,8 +70,7 @@ def _ffmpeg_static_fallback(face_path: str, audio_path: str, out_path: str) -> d
         "-i", audio_path,
         "-c:v", "libx264",
         "-tune", "stillimage",
-        "-c:a", "aac",
-        "-b:a", "192k",
+        "-c:a", "aac", "-b:a", "192k",
         "-pix_fmt", "yuv420p",
         "-shortest",
         "-t", str(duration + 0.5),
@@ -94,9 +80,40 @@ def _ffmpeg_static_fallback(face_path: str, audio_path: str, out_path: str) -> d
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if result.returncode != 0:
             return {"success": False, "error": result.stderr[-500:]}
-        return {"success": True, "video_path": out_path, "engine": "ffmpeg_static"}
+        return {"success": True, "video_path": out_path, "audio_path": audio_path,
+                "engine": "ffmpeg_static"}
     except subprocess.TimeoutExpired:
         return {"success": False, "error": "ffmpeg timed out building static video."}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+def create_idle_loop(face_path: str, duration: int = 4) -> dict[str, Any]:
+    """
+    Create a short looping 'idle' video from the face image (silent, no audio).
+    Used to show the twin 'waiting' between turns.
+    Returns {"success": True, "video_path": str} or {"success": False, "error": str}
+    """
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    if not shutil.which("ffmpeg"):
+        return {"success": False, "error": "ffmpeg not found"}
+    out_path = str(OUTPUT_DIR / "idle_loop.mp4")
+    cmd = [
+        "ffmpeg", "-y",
+        "-loop", "1",
+        "-i", face_path,
+        "-c:v", "libx264",
+        "-tune", "stillimage",
+        "-pix_fmt", "yuv420p",
+        "-t", str(duration),
+        "-vf", "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2",
+        out_path,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            return {"success": False, "error": result.stderr[-400:]}
+        return {"success": True, "video_path": out_path}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -108,16 +125,10 @@ def generate_lip_sync_video(
 ) -> dict[str, Any]:
     """
     Generate a lip-synced video of the face speaking the audio.
-
-    Tries Wav2Lip first; falls back to an ffmpeg static video.
-
-    Args:
-        face_path: Path to face image (jpg/png) or video.
-        audio_path: Path to speech audio (wav/mp3).
-        out_path: Destination mp4. Auto-generated if None.
+    Tries Wav2Lip first; falls back to ffmpeg static video.
 
     Returns:
-        {"success": True, "video_path": str, "engine": str}
+        {"success": True, "video_path": str, "audio_path": str, "engine": str}
         or {"success": False, "error": str}
     """
     OUTPUT_DIR.mkdir(exist_ok=True)
@@ -130,17 +141,15 @@ def generate_lip_sync_video(
     if not Path(audio_path).exists():
         return {"success": False, "error": f"Audio file not found: {audio_path}"}
 
-    # Try Wav2Lip
     if _wav2lip_available():
         result = _run_wav2lip(face_path, audio_path, out_path)
         if result["success"]:
             return result
-        # Fall through with a note
         fallback_reason = result.get("error", "Wav2Lip failed")
     else:
-        fallback_reason = "Wav2Lip not installed (models/Wav2Lip/inference.py or models/wav2lip_gan.pth missing)"
+        fallback_reason = ("Wav2Lip not installed — "
+                           "models/Wav2Lip/inference.py or models/wav2lip_gan.pth missing")
 
-    # ffmpeg static fallback
     fb = _ffmpeg_static_fallback(face_path, audio_path, out_path)
     if fb["success"]:
         fb["fallback_reason"] = fallback_reason
